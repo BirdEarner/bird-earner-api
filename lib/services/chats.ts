@@ -253,7 +253,17 @@ export async function createOrGetThread(jobId: string, freelancerId: string, cli
         }
     }
 
-    return thread;
+    // Attach user IDs so clients can resolve receiverId without relying on nav params alone
+    const [clientRow, freelancerRow] = await Promise.all([
+        db.selectFrom('clients').select('userId').where('id', '=', thread.clientId).executeTakeFirst(),
+        db.selectFrom('freelancers').select('userId').where('id', '=', thread.freelancerId).executeTakeFirst(),
+    ]);
+
+    return {
+        ...thread,
+        clientUserId: clientRow?.userId ?? null,
+        freelancerUserId: freelancerRow?.userId ?? null,
+    };
 }
 
 /**

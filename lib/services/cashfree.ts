@@ -1,0 +1,206 @@
+import crypto from 'crypto';
+
+const CASHFREE_API_VERSION = '2023-08-01';
+
+export type CashfreeEnvironment = 'SANDBOX' | 'PRODUCTION';
+
+export function getCashfreeEnvironment(): CashfreeEnvironment {
+    const raw = (process.env.CASHFREE_ENV || 'SANDBOX').trim().toUpperCase();
+    return raw === 'PRODUCTION' ? 'PRODUCTION' : 'SANDBOX';
+}
+
+export function getCashfreeAppId(): string {
+    return process.env.CASHFREE_APP_ID?.trim() || '';
+}
+
+function getCashfreeSecretKey(): string {
+    return process.env.CASHFREE_SECRET_KEY?.trim() || '';
+}
+
+function getCashfreeBaseUrl(): string {
+    return getCashfreeEnvironment() === 'PRODUCTION'
+        ? 'https://api.cashfree.com/pg'
+        : 'https://sandbox.cashfree.com/pg';
+}
+
+function assertCashfreeConfigured() {
+    const appId = getCashfreeAppId();
+    const secret = getCashfreeSecretKey();
+    if (!appId || !secret) {
+        const missing = [
+            !appId && 'CASHFREE_APP_ID',
+            !secret && 'CASHFREE_SECRET_KEY',
+        ].filter(Boolean);
+        throw new Error(`Cashfree credentials are missing: ${missing.join(', ')}`);
+    }
+}
+
+async function cashfreeRequest<T>(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: Record<string, unknown>
+): Promise<T> {
+    assertCashfreeConfigured();
+
+    const response = await fetch(`${getCashfreeBaseUrl()}${path}`, {
+        method,
+        headers: {
+            'Content-Type': 'application/json',
+            'x-api-version': CASHFREE_API_VERSION,
+            'x-client-id': getCashfreeAppId(),
+            'x-client-secret': getCashfreeSecretKey(),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        const message =
+            (data as any)?.message ||
+            (data as any)?.error?.message ||
+            `Cashfree request failed (${response.status})`;
+        throw new Error(message);
+    }
+    return data as T;
+}
+
+export type CreateCashfreeOrderParams = {
+    amount: number; // INR
+    orderId: string;
+    userId: string;
+    type: 'WALLET_DEPOSIT' | 'SETTLEMENT';
+    description?: string;
+    customerName?: string;
+    customerEmail?: string;
+    customerPhone?: string;
+};
+
+export type CashfreeOrderResult = {
+    orderId: string;
+    paymentSessionId: string;
+    orderAmount: number;
+    orderCurrency: string;
+    orderStatus: string;
+    environment: CashfreeEnvironment;
+};
+
+/**
+ * Create a Cashfree PG order and return payment_session_id for Drop / Web checkout.
+ */
+export async function createCashfreeOrder(
+    params: CreateCashfreeOrderParams
+): Promise<CashfreeOrderResult> {
+    const phone =
+        (params.customerPhone || '').replace(/\D/g, '').slice(-10) || '9999999999';
+
+    const payload = {
+        order_id: params.orderId,
+        order_amount: Math.round(params.amount * 100) / 100,
+        order_currency: 'INR',
+        customer_details: {
+            customer_id: params.userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50) || `user_${Date.now()}`,
+            customer_phone: phone,
+            ...(params.customerEmail ? { customer_email: params.customerEmail } : {}),
+            ...(params.customerName ? { customer_name: params.customerName } : {}),
+        },
+        order_meta: {
+            // Mobile SDK does not need a browser return URL; keep a placeholder for PG completeness
+            return_url: `${process.env.NEXT_PUBLIC_BASE_URL || 'https://birdearner.com'}/payments/cashfree-return?order_id={order_id}`,
+        },
+        order_tags: {
+            userId: params.userId,
+            type: params.type,
+            description: (params.description || params.type).slice(0, 255),
+        },
+        order_note: (params.description || params.type).slice(0, 200),
+    };
+
+    const data = await cashfreeRequest<{
+        order_id: string;
+        payment_session_id: string;
+        order_amount: number;
+        order_currency: string;
+        order_status: string;
+    }>('POST', '/orders', payload);
+
+    if (!data.payment_session_id || !data.order_id) {
+        throw new Error('Cashfree did not return a payment session');
+    }
+
+    return {
+        orderId: data.order_id,
+        paymentSessionId: data.payment_session_id,
+        orderAmount: Number(data.order_amount),
+        orderCurrency: data.order_currency || 'INR',
+        orderStatus: data.order_status,
+        environment: getCashfreeEnvironment(),
+    };
+}
+
+export type CashfreeFetchedOrder = {
+    orderId: string;
+    orderAmount: number;
+    orderCurrency: string;
+    orderStatus: string;
+    userId?: string;
+    type?: string;
+    cfPaymentId?: string | null;
+};
+
+/**
+ * Fetch order status from Cashfree. Paid orders have order_status === 'PAID'.
+ */
+export async function fetchCashfreeOrder(orderId: string): Promise<CashfreeFetchedOrder> {
+    const data = await cashfreeRequest<{
+        order_id: string;
+        order_amount: number;
+        order_currency: string;
+        order_status: string;
+        order_tags?: Record<string, string>;
+        cf_order_id?: string;
+    }>('GET', `/orders/${encodeURIComponent(orderId)}`);
+
+    return {
+        orderId: data.order_id,
+        orderAmount: Number(data.order_amount),
+        orderCurrency: data.order_currency || 'INR',
+        orderStatus: data.order_status,
+        userId: data.order_tags?.userId,
+        type: data.order_tags?.type,
+        cfPaymentId: data.cf_order_id || null,
+    };
+}
+
+/**
+ * Verify Cashfree webhook signature (x-webhook-signature + x-webhook-timestamp).
+ * Uses CASHFREE_WEBHOOK_SECRET when set, otherwise CASHFREE_SECRET_KEY.
+ */
+export function verifyCashfreeWebhook(
+    payload: string,
+    signature: string,
+    timestamp: string
+): boolean {
+    const secret =
+        process.env.CASHFREE_WEBHOOK_SECRET?.trim() ||
+        getCashfreeSecretKey();
+
+    if (!secret || !signature || !timestamp) {
+        console.warn('Cashfree webhook verification missing secret, signature, or timestamp');
+        return false;
+    }
+
+    const signedPayload = `${timestamp}${payload}`;
+    const expected = crypto
+        .createHmac('sha256', secret)
+        .update(signedPayload)
+        .digest('base64');
+
+    try {
+        const a = Buffer.from(expected);
+        const b = Buffer.from(signature);
+        if (a.length !== b.length) return false;
+        return crypto.timingSafeEqual(a, b);
+    } catch {
+        return expected === signature;
+    }
+}

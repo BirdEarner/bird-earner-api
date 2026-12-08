@@ -1,15 +1,50 @@
 import { NextResponse } from 'next/server';
 import { getUserIdFromRequest } from '@/lib/auth';
 import razorpay, { verifyRazorpaySignature } from '@/lib/services/razorpay';
+import { fetchCashfreeOrder } from '@/lib/services/cashfree';
+import { getActivePaymentGateway } from '@/lib/services/payments/gateway';
 import { depositClientFunds, settleFreelancerBalance } from '@/lib/services/wallet';
 import { z } from 'zod';
 import { validateBody } from '@/lib/validation';
 
-const verifyPaymentSchema = z.object({
+const razorpaySchema = z.object({
+  gateway: z.literal('razorpay').optional(),
   razorpay_order_id: z.string(),
   razorpay_payment_id: z.string(),
   razorpay_signature: z.string(),
 });
+
+const cashfreeSchema = z.object({
+  gateway: z.literal('cashfree'),
+  orderId: z.string().min(1),
+  paymentId: z.string().optional(),
+});
+
+const verifyPaymentSchema = z.union([cashfreeSchema, razorpaySchema]);
+
+async function fulfillPayment(
+  userId: string,
+  amountInInr: number,
+  paymentType: string,
+  paymentId: string,
+  providerLabel: string
+) {
+  if (paymentType === 'SETTLEMENT') {
+    return settleFreelancerBalance(
+      userId,
+      amountInInr,
+      `Outstanding balance settlement via ${providerLabel} (ID: ${paymentId})`,
+      paymentId
+    );
+  }
+
+  return depositClientFunds(
+    userId,
+    amountInInr,
+    `Wallet deposit via ${providerLabel} (ID: ${paymentId})`,
+    paymentId
+  );
+}
 
 export async function POST(request: Request) {
   try {
@@ -25,9 +60,57 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: false, message: validationResult.error }, { status: 400 });
     }
 
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = validationResult.data;
+    const data = validationResult.data;
+    const activeGateway = getActivePaymentGateway();
+    const requestedGateway =
+      'gateway' in data && data.gateway ? data.gateway : 'razorpay';
 
-    // 1. Verify Signature
+    if (requestedGateway !== activeGateway) {
+      return NextResponse.json({
+        success: false,
+        message: `Active payment gateway is ${activeGateway}. Restart is required after changing PAYMENT_GATEWAY.`,
+      }, { status: 400 });
+    }
+
+    if (requestedGateway === 'cashfree' && 'orderId' in data) {
+      const order = await fetchCashfreeOrder(data.orderId);
+
+      if (order.userId && order.userId !== userId) {
+        return NextResponse.json({ success: false, message: 'Order ownership mismatch' }, { status: 403 });
+      }
+
+      if (order.orderStatus !== 'PAID') {
+        return NextResponse.json({
+          success: false,
+          message: `Payment not completed (status: ${order.orderStatus})`,
+        }, { status: 400 });
+      }
+
+      const paymentType = order.type || 'WALLET_DEPOSIT';
+      const paymentId = data.paymentId || order.cfPaymentId || `cf_${order.orderId}`;
+
+      const result = await fulfillPayment(
+        userId,
+        order.orderAmount,
+        paymentType,
+        paymentId,
+        'Cashfree'
+      );
+
+      return NextResponse.json({
+        success: true,
+        message: paymentType === 'SETTLEMENT' ? 'Balance settled successfully' : 'Payment verified and wallet updated',
+        data: result,
+      });
+    }
+
+    // Razorpay path
+    if (!('razorpay_order_id' in data)) {
+      return NextResponse.json({ success: false, message: 'Invalid payment payload' }, { status: 400 });
+    }
+
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = data;
+
     const isValid = verifyRazorpaySignature(
       razorpay_order_id,
       razorpay_payment_id,
@@ -38,39 +121,27 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: false, message: 'Invalid payment signature' }, { status: 400 });
     }
 
-    // 2. Fetch Order from Razorpay to verify amount and owner
     const order = await razorpay.orders.fetch(razorpay_order_id);
-    
-    // Verify this order belongs to this user (stored in notes during creation)
+
     if (order.notes?.userId !== userId) {
-        return NextResponse.json({ success: false, message: 'Order ownership mismatch' }, { status: 403 });
+      return NextResponse.json({ success: false, message: 'Order ownership mismatch' }, { status: 403 });
     }
 
-    // 3. Deposit funds to wallet or settle balance based on order type
-    const amountInInr = Number(order.amount) / 100; // Razorpay stores in paise
-    const paymentType = order.notes?.type || 'WALLET_DEPOSIT';
-    
-    let result;
-    if (paymentType === 'SETTLEMENT') {
-        result = await settleFreelancerBalance(
-            userId,
-            amountInInr,
-            `Outstanding balance settlement via Razorpay (ID: ${razorpay_payment_id})`,
-            razorpay_payment_id
-        );
-    } else {
-        result = await depositClientFunds(
-            userId,
-            amountInInr,
-            `Wallet deposit via Razorpay (ID: ${razorpay_payment_id})`,
-            razorpay_payment_id
-        );
-    }
+    const amountInInr = Number(order.amount) / 100;
+    const paymentType = (order.notes?.type as string) || 'WALLET_DEPOSIT';
+
+    const result = await fulfillPayment(
+      userId,
+      amountInInr,
+      paymentType,
+      razorpay_payment_id,
+      'Razorpay'
+    );
 
     return NextResponse.json({
       success: true,
       message: paymentType === 'SETTLEMENT' ? 'Balance settled successfully' : 'Payment verified and wallet updated',
-      data: result
+      data: result,
     });
 
   } catch (error: any) {

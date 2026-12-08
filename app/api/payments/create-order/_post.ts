@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import { getUserIdFromRequest } from '@/lib/auth';
 import { createRazorpayOrder, razorpayKeyId } from '@/lib/services/razorpay';
+import { createCashfreeOrder } from '@/lib/services/cashfree';
+import { getActivePaymentGateway } from '@/lib/services/payments/gateway';
 import { z } from 'zod';
 import { validateBody } from '@/lib/validation';
 import { db } from '@/lib/db';
@@ -9,6 +11,9 @@ const createOrderSchema = z.object({
   amount: z.number().positive(),
   description: z.string().optional(),
   type: z.enum(['WALLET_DEPOSIT', 'SETTLEMENT']).default('WALLET_DEPOSIT'),
+  customerName: z.string().optional(),
+  customerEmail: z.union([z.string().email(), z.literal('')]).optional(),
+  customerPhone: z.string().optional(),
 });
 
 export async function POST(request: Request) {
@@ -25,7 +30,14 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: false, message: validationResult.error }, { status: 400 });
     }
 
-    const { amount, description, type = 'WALLET_DEPOSIT' } = validationResult.data;
+    const {
+      amount,
+      description,
+      type = 'WALLET_DEPOSIT',
+      customerName,
+      customerEmail,
+      customerPhone,
+    } = validationResult.data;
 
     // Profile-based authorization: wallet deposits credit a Client wallet, so
     // only a user with a Client profile may initiate one. Settlement payments
@@ -60,25 +72,62 @@ export async function POST(request: Request) {
         }
     }
 
-    // Create Razorpay Order
+    const gateway = getActivePaymentGateway();
+    const receiptBase = `${type.toLowerCase()}_${userId.substring(0, 8)}_${Date.now()}`;
+    const noteDescription =
+      description || (type === 'SETTLEMENT' ? 'Outstanding Balance Settlement' : 'Wallet Deposit');
+
+    if (gateway === 'cashfree') {
+      // Cashfree order_id must be alphanumeric with _ or - (max 50)
+      const orderId = receiptBase.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 50);
+
+      const order = await createCashfreeOrder({
+        amount,
+        orderId,
+        userId,
+        type,
+        description: noteDescription,
+        customerName,
+        customerEmail: customerEmail || undefined,
+        customerPhone,
+      });
+
+      return NextResponse.json({
+        success: true,
+        gateway: 'cashfree',
+        order: {
+          id: order.orderId,
+          amount: Math.round(order.orderAmount * 100),
+          currency: order.orderCurrency,
+          paymentSessionId: order.paymentSessionId,
+          environment: order.environment,
+          key: null,
+        },
+      });
+    }
+
+    // Default: Razorpay
     const order = await createRazorpayOrder(
       amount,
-      `${type.toLowerCase()}_${userId.substring(0, 8)}_${Date.now()}`,
+      receiptBase,
       {
         userId,
-        type: type,
-        description: description || (type === 'SETTLEMENT' ? 'Outstanding Balance Settlement' : 'Wallet Deposit')
+        type,
+        description: noteDescription,
       }
     );
 
     return NextResponse.json({
       success: true,
+      gateway: 'razorpay',
       order: {
         id: order.id,
         amount: order.amount,
         currency: order.currency,
-        key: razorpayKeyId // Share public key with frontend
-      }
+        key: razorpayKeyId,
+        paymentSessionId: null,
+        environment: null,
+      },
     });
 
   } catch (error: any) {
