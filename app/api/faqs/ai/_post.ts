@@ -11,7 +11,11 @@ const aiFaqSchema = z.object({
     history: z.array(z.string()).optional().default([]),
 });
 
-async function callOpenRouter(messages: any[], model: string = 'google/gemini-2.0-flash-001') {
+// gemini-2.0-flash-001 was retired on OpenRouter; keep in sync with /api/transcribe
+const OPENROUTER_MODEL =
+    process.env.OPENROUTER_MODEL?.trim() || 'google/gemini-2.5-flash';
+
+async function callOpenRouter(messages: any[], model: string = OPENROUTER_MODEL) {
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
         headers: {
