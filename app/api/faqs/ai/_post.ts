@@ -6,6 +6,9 @@ import Fuse from 'fuse.js';
 
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
 
+const NO_MATCH_ANSWER =
+    'I could not find a clear answer to this in the help centre. Please open My Profile > Contact Us and send us your question. Our support team will reply with a ticket number.';
+
 const aiFaqSchema = z.object({
     question: z.string().min(1, 'Question is required'),
     history: z.array(z.string()).optional().default([]),
@@ -127,14 +130,28 @@ export async function POST(request: Request) {
             ignoreLocation: true,
         });
 
-        const topResults = fuse.search(refinedQuery).slice(0, 5).map(res => res.item);
+        // The table can hold the same question more than once, so keep the first
+        // hit for each question and then take the best 6 matches.
+        const seenQuestions = new Set<string>();
+        const topResults = fuse
+            .search(refinedQuery)
+            .map(res => res.item)
+            .filter(faq => {
+                const key = faq.question.trim().toLowerCase();
+                if (seenQuestions.has(key)) return false;
+                seenQuestions.add(key);
+                return true;
+            })
+            .slice(0, 6);
 
         if (topResults.length === 0) {
-            return NextResponse.json({ answer: 'No relevant answers found in the database.' });
+            return NextResponse.json({ answer: NO_MATCH_ANSWER });
         }
 
         // Step 3: Select best answer
-        const context = topResults.map(faq => `ID: ${faq.id}, Question: ${faq.question}, Answer Snippet: ${faq.answer.substring(0, 100)}...`).join('\n\n');
+        const context = topResults
+            .map(faq => `ID: ${faq.id}, Question: ${faq.question}, Answer: ${faq.answer.substring(0, 400)}`)
+            .join('\n\n');
         const selection = await callOpenRouter([
             {
                 role: 'system',
@@ -151,7 +168,7 @@ export async function POST(request: Request) {
         const selectedId = selectedIdMatch || null;
 
         if (!selectedId || selectedId === '0') {
-            return NextResponse.json({ error: 'The assistant could not determine a suitable answer.' }, { status: 500 });
+            return NextResponse.json({ answer: NO_MATCH_ANSWER });
         }
 
         const selectedFaq = await db.selectFrom('faqTable')
