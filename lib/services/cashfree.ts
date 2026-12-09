@@ -171,25 +171,7 @@ export async function fetchCashfreeOrder(orderId: string): Promise<CashfreeFetch
     };
 }
 
-/**
- * Verify Cashfree webhook signature (x-webhook-signature + x-webhook-timestamp).
- * Uses CASHFREE_WEBHOOK_SECRET when set, otherwise CASHFREE_SECRET_KEY.
- */
-export function verifyCashfreeWebhook(
-    payload: string,
-    signature: string,
-    timestamp: string
-): boolean {
-    const secret =
-        process.env.CASHFREE_WEBHOOK_SECRET?.trim() ||
-        getCashfreeSecretKey();
-
-    if (!secret || !signature || !timestamp) {
-        console.warn('Cashfree webhook verification missing secret, signature, or timestamp');
-        return false;
-    }
-
-    const signedPayload = `${timestamp}${payload}`;
+function hmacMatches(secret: string, signedPayload: string, signature: string): boolean {
     const expected = crypto
         .createHmac('sha256', secret)
         .update(signedPayload)
@@ -203,4 +185,33 @@ export function verifyCashfreeWebhook(
     } catch {
         return expected === signature;
     }
+}
+
+/**
+ * Verify Cashfree webhook signature (x-webhook-signature + x-webhook-timestamp).
+ * Cashfree PG signs with the client secret; some dashboards also allow a
+ * dedicated webhook secret — try both so either setup works.
+ */
+export function verifyCashfreeWebhook(
+    payload: string,
+    signature: string,
+    timestamp: string
+): boolean {
+    if (!signature || !timestamp) {
+        console.warn('Cashfree webhook verification missing signature or timestamp');
+        return false;
+    }
+
+    const signedPayload = `${timestamp}${payload}`;
+    const secrets = [
+        getCashfreeSecretKey(),
+        process.env.CASHFREE_WEBHOOK_SECRET?.trim() || '',
+    ].filter(Boolean);
+
+    if (secrets.length === 0) {
+        console.warn('Cashfree webhook verification: no secret configured');
+        return false;
+    }
+
+    return secrets.some((secret) => hmacMatches(secret, signedPayload, signature));
 }

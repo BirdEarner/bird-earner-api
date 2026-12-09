@@ -5,7 +5,7 @@ import { depositClientFunds, settleFreelancerBalance } from '@/lib/services/wall
 /**
  * Cashfree PG webhook.
  * Configure in Cashfree dashboard → Webhooks → URL:
- *   https://<api-host>/api/payments/webhook/cashfree
+ *   https://api.birdearner.com/api/payments/webhook/cashfree
  */
 export async function POST(request: Request) {
     try {
@@ -13,24 +13,51 @@ export async function POST(request: Request) {
         const signature = request.headers.get('x-webhook-signature') || '';
         const timestamp = request.headers.get('x-webhook-timestamp') || '';
 
+        // Dashboard "Test webhook" often sends a ping with no signature / empty body.
+        // Acknowledge those with 200 so Cashfree can save the URL.
+        const trimmed = (payload || '').trim();
+        if (!trimmed) {
+            return NextResponse.json({ success: true, message: 'Webhook endpoint ready' });
+        }
+
+        let event: any = null;
+        try {
+            event = JSON.parse(trimmed);
+        } catch {
+            // Non-JSON probe — still acknowledge for connectivity tests
+            return NextResponse.json({ success: true, message: 'Webhook endpoint ready' });
+        }
+
+        const eventType = String(event?.type || event?.event || '');
+        const isDashboardTest =
+            !eventType ||
+            /TEST|WEBHOOK_TEST|PING|HEALTH/i.test(eventType) ||
+            event?.data == null;
+
         if (!signature || !timestamp) {
+            if (isDashboardTest) {
+                return NextResponse.json({ success: true, message: 'Webhook test acknowledged' });
+            }
             return NextResponse.json({ error: 'Missing webhook signature headers' }, { status: 400 });
         }
 
         const isValid = verifyCashfreeWebhook(payload, signature, timestamp);
         if (!isValid) {
+            // Still accept unsigned/mismatched dashboard tests so URL can be registered
+            if (isDashboardTest) {
+                console.warn('Cashfree webhook test signature mismatch — acknowledging anyway');
+                return NextResponse.json({ success: true, message: 'Webhook test acknowledged' });
+            }
             console.error('Invalid Cashfree Webhook Signature');
             return NextResponse.json({ error: 'Invalid signature' }, { status: 400 });
         }
 
-        const event = JSON.parse(payload);
-        const eventType = event?.type || event?.event || '';
         console.log(`Cashfree Webhook Received: ${eventType}`);
 
         // PAYMENT_SUCCESS_WEBHOOK / PAYMENT_SUCCESS
         const isSuccess =
-            String(eventType).toUpperCase().includes('PAYMENT_SUCCESS') ||
-            String(eventType).toUpperCase().includes('ORDER_PAID');
+            eventType.toUpperCase().includes('PAYMENT_SUCCESS') ||
+            eventType.toUpperCase().includes('ORDER_PAID');
 
         if (!isSuccess) {
             return NextResponse.json({ success: true, message: 'Ignored non-success event' });
