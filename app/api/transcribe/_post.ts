@@ -49,7 +49,8 @@ export async function POST(request: Request) {
                         'Content-Type': 'application/json',
                     },
                     body: JSON.stringify({
-                        model: 'google/gemini-2.5-flash',
+                        // gemini-2.5-flash is retired on OpenRouter; keep in sync with /api/faqs/ai
+                        model: 'google/gemini-3.8-flash',
                         messages: [
                             {
                                 role: 'user',

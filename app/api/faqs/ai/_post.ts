@@ -11,43 +11,60 @@ const aiFaqSchema = z.object({
     history: z.array(z.string()).optional().default([]),
 });
 
-// gemini-2.0-flash-001 was retired on OpenRouter; keep in sync with /api/transcribe
-const DEFAULT_OPENROUTER_MODEL = 'google/gemini-2.5-flash';
-const RETIRED_OPENROUTER_MODELS = new Set([
-    'google/gemini-2.0-flash-001',
-    'gemini-2.0-flash-001',
-]);
+// OpenRouter retires model ids without notice (google/gemini-2.0-flash-001 and
+// google/gemini-2.5-flash are already retired). Try the next id when OpenRouter
+// answers 404 for a retired model. Keep in sync with /api/transcribe.
+const DEFAULT_OPENROUTER_MODELS = [
+    'google/gemini-3.8-flash',
+    'google/gemini-3.5-flash',
+    'google/gemini-3.1-flash-lite',
+];
 
-// Ignore a retired model left behind in the OPENROUTER_MODEL env var, otherwise
-// OpenRouter answers 404 for every request.
-const configuredModel = process.env.OPENROUTER_MODEL?.trim();
-const OPENROUTER_MODEL =
-    configuredModel && !RETIRED_OPENROUTER_MODELS.has(configuredModel)
-        ? configuredModel
-        : DEFAULT_OPENROUTER_MODEL;
+const OPENROUTER_MODELS = [
+    process.env.OPENROUTER_MODEL?.trim(),
+    ...DEFAULT_OPENROUTER_MODELS,
+].filter((model, index, list): model is string =>
+    Boolean(model) && list.indexOf(model) === index
+);
 
-async function callOpenRouter(messages: any[], model: string = OPENROUTER_MODEL) {
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-            'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
-            'HTTP-Referer': process.env.NEXT_PUBLIC_BASE_URL || 'http://localhost:3000',
-            'X-OpenRouter-Title': 'BirdEarner',
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-            model,
-            messages,
-        }),
-    });
+function isRetiredModelError(status: number, error: any) {
+    if (status !== 404) return false;
+    const message = String(error?.error?.message ?? error?.message ?? '');
+    return /no longer available|no provider serves|not a valid model|not found/i.test(message);
+}
 
-    if (!response.ok) {
-        const error = await response.json();
-        console.error('OpenRouter Error:', error);
-        throw new Error('Failed to fetch from OpenRouter');
+async function callOpenRouter(messages: any[]) {
+    let lastError: unknown = null;
+
+    for (const model of OPENROUTER_MODELS) {
+        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
+                'HTTP-Referer': process.env.NEXT_PUBLIC_BASE_URL || 'http://localhost:3000',
+                'X-OpenRouter-Title': 'BirdEarner',
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+                model,
+                messages,
+            }),
+        });
+
+        if (response.ok) {
+            return response.json();
+        }
+
+        lastError = await response.json().catch(() => null);
+        console.error(`OpenRouter Error [${model}]:`, lastError);
+
+        // Only a retired model is worth retrying with another id.
+        if (!isRetiredModelError(response.status, lastError)) {
+            break;
+        }
     }
 
-    return response.json();
+    throw new Error('Failed to fetch from OpenRouter');
 }
 
 export async function POST(request: Request) {
