@@ -12,8 +12,19 @@ const aiFaqSchema = z.object({
 });
 
 // gemini-2.0-flash-001 was retired on OpenRouter; keep in sync with /api/transcribe
+const DEFAULT_OPENROUTER_MODEL = 'google/gemini-2.5-flash';
+const RETIRED_OPENROUTER_MODELS = new Set([
+    'google/gemini-2.0-flash-001',
+    'gemini-2.0-flash-001',
+]);
+
+// Ignore a retired model left behind in the OPENROUTER_MODEL env var, otherwise
+// OpenRouter answers 404 for every request.
+const configuredModel = process.env.OPENROUTER_MODEL?.trim();
 const OPENROUTER_MODEL =
-    process.env.OPENROUTER_MODEL?.trim() || 'google/gemini-2.5-flash';
+    configuredModel && !RETIRED_OPENROUTER_MODELS.has(configuredModel)
+        ? configuredModel
+        : DEFAULT_OPENROUTER_MODEL;
 
 async function callOpenRouter(messages: any[], model: string = OPENROUTER_MODEL) {
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
