@@ -38,7 +38,8 @@ export async function GET(request: Request) {
                 'ba.accountNumber',
                 'ba.ifscCode',
                 'users.fullName as full_name',
-                'users.email'
+                'users.email',
+                'users.isTestAccount as is_test_account'
             ]);
 
         if (search) {

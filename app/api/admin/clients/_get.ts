@@ -34,6 +34,7 @@ export async function GET(request: Request) {
                 'clients.createdAt',
                 'users.fullName as full_name',
                 'users.email',
+                'users.isTestAccount as is_test_account',
                 sql<string | null>`NULL`.as('mobile_number'),
                 sql<number>`1`.as('level'),
                 sql<number>`0`.as('XP')
