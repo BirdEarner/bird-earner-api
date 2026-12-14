@@ -85,6 +85,23 @@ export type CashfreeOrderResult = {
 };
 
 /**
+ * Cashfree validates reserved order_tags (and increasingly all tag values) strictly:
+ * no HTML, URLs, line breaks, or emoji / currency symbols like ₹.
+ * Keep metadata ASCII-safe; put the human-readable text in order_note only.
+ */
+function sanitizeCashfreeTagValue(value: string, maxLen = 100): string {
+    return value
+        .replace(/https?:\/\/\S+/gi, '')
+        .replace(/<[^>]*>/g, '')
+        .replace(/[\r\n\u2028\u2029]+/g, ' ')
+        // Strip emoji / symbols outside basic printable ASCII (keeps letters, digits, punctuation)
+        .replace(/[^\x20-\x7E]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, maxLen);
+}
+
+/**
  * Create a Cashfree PG order and return payment_session_id for Drop / Web checkout.
  */
 export async function createCashfreeOrder(
@@ -92,6 +109,11 @@ export async function createCashfreeOrder(
 ): Promise<CashfreeOrderResult> {
     const phone =
         (params.customerPhone || '').replace(/\D/g, '').slice(-10) || '9999999999';
+
+    const rawDescription = params.description || params.type;
+    const checkoutContext =
+        sanitizeCashfreeTagValue(rawDescription, 100) ||
+        (params.type === 'SETTLEMENT' ? 'Outstanding Balance Settlement' : 'Wallet Deposit');
 
     const payload = {
         order_id: params.orderId,
@@ -108,11 +130,12 @@ export async function createCashfreeOrder(
             return_url: `${process.env.NEXT_PUBLIC_BASE_URL || 'https://birdearner.com'}/payments/cashfree-return?order_id={order_id}`,
         },
         order_tags: {
-            userId: params.userId,
-            type: params.type,
-            description: (params.description || params.type).slice(0, 255),
+            userId: sanitizeCashfreeTagValue(params.userId, 255),
+            type: sanitizeCashfreeTagValue(params.type, 50),
+            checkout_context: checkoutContext,
         },
-        order_note: (params.description || params.type).slice(0, 200),
+        // Full text (incl. ₹) is fine here — Cashfree does not apply order_tags rules to order_note
+        order_note: rawDescription.slice(0, 200),
     };
 
     const data = await cashfreeRequest<{
@@ -189,8 +212,9 @@ function hmacMatches(secret: string, signedPayload: string, signature: string): 
 
 /**
  * Verify Cashfree webhook signature (x-webhook-signature + x-webhook-timestamp).
- * Cashfree PG signs with the client secret; some dashboards also allow a
- * dedicated webhook secret — try both so either setup works.
+ * Cashfree PG signs with your client secret key (CASHFREE_SECRET_KEY). The
+ * dashboard does not collect a separate webhook secret — that is expected.
+ * CASHFREE_WEBHOOK_SECRET is only tried if set (rare custom setups).
  */
 export function verifyCashfreeWebhook(
     payload: string,
