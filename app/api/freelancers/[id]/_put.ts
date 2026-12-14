@@ -168,6 +168,20 @@ export async function PUT(
         } else if (freelancerUpdateData.selectedServices !== undefined) {
             updatePayload.selectedServices = safeStringify(freelancerUpdateData.selectedServices);
         }
+        // Per-service details (starting price + image) keyed by service id, e.g.
+        // { "<serviceId>": { "price": 500, "imageUrl": "https://..." } }
+        if (freelancerUpdateData.serviceDetails !== undefined) {
+            const serviceDetails = freelancerUpdateData.serviceDetails;
+            if (serviceDetails !== null && (typeof serviceDetails !== 'object' || Array.isArray(serviceDetails))) {
+                return NextResponse.json({ success: false, message: 'serviceDetails must be an object keyed by service id' }, { status: 400 });
+            }
+            for (const [key, value] of Object.entries(serviceDetails || {})) {
+                if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                    return NextResponse.json({ success: false, message: `serviceDetails.${key} must be an object` }, { status: 400 });
+                }
+            }
+            updatePayload.serviceDetails = safeStringify(serviceDetails);
+        }
         if (freelancerUpdateData.highestQualification !== undefined) updatePayload.highestQualification = freelancerUpdateData.highestQualification;
         if (freelancerUpdateData.experience !== undefined) updatePayload.experience = freelancerUpdateData.experience;
         if (freelancerUpdateData.profileHeading !== undefined) updatePayload.profileHeading = freelancerUpdateData.profileHeading;
