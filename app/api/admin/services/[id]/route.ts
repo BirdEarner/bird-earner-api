@@ -29,6 +29,22 @@ const birdFeeSchema = z.preprocess((value) => {
     message: 'Maximum Budget (Global) must be greater than or equal to Minimum Budget (Global)',
 }));
 
+// The admin panel sends FormData, so booleans and numbers arrive as strings.
+const toBoolean = (value: unknown) => {
+    if (typeof value === 'string') {
+        const normalised = value.trim().toLowerCase();
+        return normalised === 'true' || normalised === '1';
+    }
+    return value;
+};
+
+const toInt = (value: unknown) => {
+    if (typeof value === 'string' && value.trim() !== '') {
+        return Number.parseInt(value, 10);
+    }
+    return value;
+};
+
 // Schema for updating a service
 const updateServiceSchema = z.object({
     name: z.string().min(1, 'Name is required').optional(),
@@ -38,6 +54,8 @@ const updateServiceSchema = z.object({
     isActive: z.boolean().optional(),
     priorityConfig: z.any().optional(),
     birdFee: birdFeeSchema.optional(),
+    showOnHome: z.preprocess(toBoolean, z.boolean().optional()),
+    homeOrder: z.preprocess(toInt, z.number().int().nonnegative().optional()),
 });
 
 const paramsSchema = z.object({
@@ -97,7 +115,35 @@ export async function PUT(
         if (data.description !== undefined) updateData.description = data.description;
         if (data.imageUrl !== undefined) updateData.imageUrl = data.imageUrl;
         if (data.isActive !== undefined) updateData.isActive = data.isActive;
-        if (data.priorityConfig !== undefined) updateData.priorityConfig = typeof data.priorityConfig === 'string' ? JSON.parse(data.priorityConfig) : data.priorityConfig;
+        // Home page settings are stored in priorityConfig.homepage.
+        if (
+            data.priorityConfig !== undefined ||
+            data.showOnHome !== undefined ||
+            data.homeOrder !== undefined
+        ) {
+            const currentPriority =
+                service.priorityConfig && typeof service.priorityConfig === 'object'
+                    ? (service.priorityConfig as Record<string, any>)
+                    : {};
+            const nextPriority =
+                data.priorityConfig === undefined
+                    ? currentPriority
+                    : typeof data.priorityConfig === 'string'
+                        ? JSON.parse(data.priorityConfig)
+                        : data.priorityConfig;
+            const currentHome =
+                currentPriority.homepage && typeof currentPriority.homepage === 'object'
+                    ? currentPriority.homepage
+                    : {};
+
+            updateData.priorityConfig = {
+                ...nextPriority,
+                homepage: {
+                    show: data.showOnHome !== undefined ? data.showOnHome : Boolean(currentHome.show),
+                    order: data.homeOrder !== undefined ? data.homeOrder : Number(currentHome.order) || 0,
+                },
+            };
+        }
         if (data.birdFee !== undefined) updateData.birdFee = typeof data.birdFee === 'string' ? JSON.parse(data.birdFee) : data.birdFee;
 
         const updatedService = await db.updateTable('services')

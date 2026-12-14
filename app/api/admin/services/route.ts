@@ -3,6 +3,7 @@ import { getAdminUser } from '@/lib/auth';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { validateBody, validateParams } from '@/lib/validation';
+import { readHomeSettings } from '@/lib/services/homepage';
 
 const birdFeeBracketSchema = z.object({
     minBudget: z.number().nonnegative({ message: 'Bracket Minimum Budget must be 0 or greater' }),
@@ -38,6 +39,22 @@ const listServicesSchema = z.object({
     category: z.string().optional().transform(v => v ? v.toUpperCase() : undefined),
 });
 
+// The admin panel sends FormData, so booleans and numbers arrive as strings.
+const toBoolean = (value: unknown) => {
+    if (typeof value === 'string') {
+        const normalised = value.trim().toLowerCase();
+        return normalised === 'true' || normalised === '1';
+    }
+    return value;
+};
+
+const toInt = (value: unknown) => {
+    if (typeof value === 'string' && value.trim() !== '') {
+        return Number.parseInt(value, 10);
+    }
+    return value;
+};
+
 // Schema for creating a service
 const createServiceSchema = z.object({
     name: z.string().min(1, 'Name is required'),
@@ -47,6 +64,8 @@ const createServiceSchema = z.object({
     isActive: z.boolean().optional().default(true),
     priorityConfig: z.any().optional(),
     birdFee: birdFeeSchema.optional(),
+    showOnHome: z.preprocess(toBoolean, z.boolean().optional().default(false)),
+    homeOrder: z.preprocess(toInt, z.number().int().nonnegative().optional().default(0)),
 });
 
 export async function GET(request: NextRequest) {
@@ -101,7 +120,10 @@ export async function GET(request: NextRequest) {
             success: true,
             message: 'Services retrieved successfully',
             data: {
-                services,
+                services: services.map((service) => ({
+                    ...service,
+                    ...readHomeSettings(service.priorityConfig),
+                })),
                 pagination: {
                     currentPage: page,
                     totalPages,
@@ -153,7 +175,15 @@ export async function POST(request: NextRequest) {
                 description: data.description,
                 imageUrl: data.imageUrl,
                 isActive: data.isActive,
-                priorityConfig: typeof data.priorityConfig === 'string' ? JSON.parse(data.priorityConfig) : data.priorityConfig,
+                priorityConfig: {
+                    ...(typeof data.priorityConfig === 'string'
+                        ? JSON.parse(data.priorityConfig)
+                        : data.priorityConfig) || {},
+                    homepage: {
+                        show: data.showOnHome,
+                        order: data.homeOrder,
+                    },
+                },
                 birdFee: typeof data.birdFee === 'string' ? JSON.parse(data.birdFee) : data.birdFee,
                 updatedAt: new Date(),
             })
