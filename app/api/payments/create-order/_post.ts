@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getUserIdFromRequest } from '@/lib/auth';
-import { createRazorpayOrder, razorpayKeyId } from '@/lib/services/razorpay';
+import { createRazorpayOrder, getRazorpayKeyId as razorpayKeyId } from '@/lib/services/razorpay';
 import { createCashfreeOrder } from '@/lib/services/cashfree';
 import { getActivePaymentGateway } from '@/lib/services/payments/gateway';
 import { z } from 'zod';
@@ -72,6 +72,13 @@ export async function POST(request: Request) {
         }
     }
 
+    const user = await db
+      .selectFrom('users')
+      .select(['isTestAccount'])
+      .where('id', '=', userId)
+      .executeTakeFirst();
+    const isTestAccount = Boolean(user?.isTestAccount);
+
     const gateway = getActivePaymentGateway();
     const receiptBase = `${type.toLowerCase()}_${userId.substring(0, 8)}_${Date.now()}`;
     const noteDescription =
@@ -90,6 +97,7 @@ export async function POST(request: Request) {
         customerName,
         customerEmail: customerEmail || undefined,
         customerPhone,
+        isTestAccount,
       });
 
       return NextResponse.json({
@@ -106,7 +114,7 @@ export async function POST(request: Request) {
       });
     }
 
-    // Default: Razorpay
+    // Default: Razorpay — test accounts use test keys, everyone else live
     const order = await createRazorpayOrder(
       amount,
       receiptBase,
@@ -114,7 +122,8 @@ export async function POST(request: Request) {
         userId,
         type,
         description: noteDescription,
-      }
+      },
+      isTestAccount
     );
 
     return NextResponse.json({
@@ -124,9 +133,9 @@ export async function POST(request: Request) {
         id: order.id,
         amount: order.amount,
         currency: order.currency,
-        key: razorpayKeyId,
+        key: razorpayKeyId(isTestAccount),
         paymentSessionId: null,
-        environment: null,
+        environment: isTestAccount ? 'SANDBOX' : 'PRODUCTION',
       },
     });
 

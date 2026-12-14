@@ -1,11 +1,12 @@
 import { NextResponse } from 'next/server';
 import { getUserIdFromRequest } from '@/lib/auth';
-import razorpay, { verifyRazorpaySignature } from '@/lib/services/razorpay';
+import { fetchRazorpayOrder, verifyRazorpaySignature } from '@/lib/services/razorpay';
 import { fetchCashfreeOrder } from '@/lib/services/cashfree';
 import { getActivePaymentGateway } from '@/lib/services/payments/gateway';
 import { depositClientFunds, settleFreelancerBalance } from '@/lib/services/wallet';
 import { z } from 'zod';
 import { validateBody } from '@/lib/validation';
+import { db } from '@/lib/db';
 
 const razorpaySchema = z.object({
   gateway: z.literal('razorpay').optional(),
@@ -72,8 +73,15 @@ export async function POST(request: Request) {
       }, { status: 400 });
     }
 
+    const user = await db
+      .selectFrom('users')
+      .select(['isTestAccount'])
+      .where('id', '=', userId)
+      .executeTakeFirst();
+    const isTestAccount = Boolean(user?.isTestAccount);
+
     if (requestedGateway === 'cashfree' && 'orderId' in data) {
-      const order = await fetchCashfreeOrder(data.orderId);
+      const order = await fetchCashfreeOrder(data.orderId, isTestAccount);
 
       if (order.userId && order.userId !== userId) {
         return NextResponse.json({ success: false, message: 'Order ownership mismatch' }, { status: 403 });
@@ -114,14 +122,15 @@ export async function POST(request: Request) {
     const isValid = verifyRazorpaySignature(
       razorpay_order_id,
       razorpay_payment_id,
-      razorpay_signature
+      razorpay_signature,
+      isTestAccount
     );
 
     if (!isValid) {
       return NextResponse.json({ success: false, message: 'Invalid payment signature' }, { status: 400 });
     }
 
-    const order = await razorpay.orders.fetch(razorpay_order_id);
+    const order = await fetchRazorpayOrder(razorpay_order_id, isTestAccount);
 
     if (order.notes?.userId !== userId) {
       return NextResponse.json({ success: false, message: 'Order ownership mismatch' }, { status: 403 });

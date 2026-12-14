@@ -4,51 +4,82 @@ const CASHFREE_API_VERSION = '2023-08-01';
 
 export type CashfreeEnvironment = 'SANDBOX' | 'PRODUCTION';
 
+export function resolveCashfreeEnvironment(isTestAccount: boolean): CashfreeEnvironment {
+    return isTestAccount ? 'SANDBOX' : 'PRODUCTION';
+}
+
+type CashfreeCredentials = {
+    environment: CashfreeEnvironment;
+    appId: string;
+    secretKey: string;
+    baseUrl: string;
+};
+
+function getCashfreeCredentials(environment: CashfreeEnvironment): CashfreeCredentials {
+    if (environment === 'SANDBOX') {
+        const appId =
+            process.env.CASHFREE_TEST_APP_ID?.trim() ||
+            process.env.CASHFREE_SANDBOX_APP_ID?.trim() ||
+            '';
+        const secretKey =
+            process.env.CASHFREE_TEST_SECRET_KEY?.trim() ||
+            process.env.CASHFREE_SANDBOX_SECRET_KEY?.trim() ||
+            '';
+        return {
+            environment,
+            appId,
+            secretKey,
+            baseUrl: 'https://sandbox.cashfree.com/pg',
+        };
+    }
+
+    return {
+        environment,
+        appId: process.env.CASHFREE_APP_ID?.trim() || '',
+        secretKey: process.env.CASHFREE_SECRET_KEY?.trim() || '',
+        baseUrl: 'https://api.cashfree.com/pg',
+    };
+}
+
+/** @deprecated Prefer resolveCashfreeEnvironment(isTestAccount) */
 export function getCashfreeEnvironment(): CashfreeEnvironment {
-    const raw = (process.env.CASHFREE_ENV || 'SANDBOX').trim().toUpperCase();
-    return raw === 'PRODUCTION' ? 'PRODUCTION' : 'SANDBOX';
+    const raw = (process.env.CASHFREE_ENV || 'PRODUCTION').trim().toUpperCase();
+    return raw === 'SANDBOX' ? 'SANDBOX' : 'PRODUCTION';
 }
 
-export function getCashfreeAppId(): string {
-    return process.env.CASHFREE_APP_ID?.trim() || '';
+export function getCashfreeAppId(isTestAccount = false): string {
+    return getCashfreeCredentials(resolveCashfreeEnvironment(isTestAccount)).appId;
 }
 
-function getCashfreeSecretKey(): string {
-    return process.env.CASHFREE_SECRET_KEY?.trim() || '';
-}
-
-function getCashfreeBaseUrl(): string {
-    return getCashfreeEnvironment() === 'PRODUCTION'
-        ? 'https://api.cashfree.com/pg'
-        : 'https://sandbox.cashfree.com/pg';
-}
-
-function assertCashfreeConfigured() {
-    const appId = getCashfreeAppId();
-    const secret = getCashfreeSecretKey();
-    if (!appId || !secret) {
+function assertCashfreeConfigured(creds: CashfreeCredentials) {
+    if (!creds.appId || !creds.secretKey) {
+        const prefix = creds.environment === 'SANDBOX' ? 'CASHFREE_TEST_' : 'CASHFREE_';
         const missing = [
-            !appId && 'CASHFREE_APP_ID',
-            !secret && 'CASHFREE_SECRET_KEY',
+            !creds.appId && `${prefix}APP_ID`,
+            !creds.secretKey && `${prefix}SECRET_KEY`,
         ].filter(Boolean);
-        throw new Error(`Cashfree credentials are missing: ${missing.join(', ')}`);
+        throw new Error(
+            `Cashfree ${creds.environment} credentials are missing: ${missing.join(', ')}`
+        );
     }
 }
 
 async function cashfreeRequest<T>(
+    environment: CashfreeEnvironment,
     method: 'GET' | 'POST',
     path: string,
     body?: Record<string, unknown>
 ): Promise<T> {
-    assertCashfreeConfigured();
+    const creds = getCashfreeCredentials(environment);
+    assertCashfreeConfigured(creds);
 
-    const response = await fetch(`${getCashfreeBaseUrl()}${path}`, {
+    const response = await fetch(`${creds.baseUrl}${path}`, {
         method,
         headers: {
             'Content-Type': 'application/json',
             'x-api-version': CASHFREE_API_VERSION,
-            'x-client-id': getCashfreeAppId(),
-            'x-client-secret': getCashfreeSecretKey(),
+            'x-client-id': creds.appId,
+            'x-client-secret': creds.secretKey,
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
     });
@@ -73,6 +104,8 @@ export type CreateCashfreeOrderParams = {
     customerName?: string;
     customerEmail?: string;
     customerPhone?: string;
+    /** When true, uses sandbox keys so Integrity allows sideloaded APKs */
+    isTestAccount?: boolean;
 };
 
 export type CashfreeOrderResult = {
@@ -107,6 +140,7 @@ function sanitizeCashfreeTagValue(value: string, maxLen = 100): string {
 export async function createCashfreeOrder(
     params: CreateCashfreeOrderParams
 ): Promise<CashfreeOrderResult> {
+    const environment = resolveCashfreeEnvironment(Boolean(params.isTestAccount));
     const phone =
         (params.customerPhone || '').replace(/\D/g, '').slice(-10) || '9999999999';
 
@@ -133,6 +167,7 @@ export async function createCashfreeOrder(
             userId: sanitizeCashfreeTagValue(params.userId, 255),
             type: sanitizeCashfreeTagValue(params.type, 50),
             checkout_context: checkoutContext,
+            acct: environment === 'SANDBOX' ? 'test' : 'live',
         },
         // Full text (incl. ₹) is fine here — Cashfree does not apply order_tags rules to order_note
         order_note: rawDescription.slice(0, 200),
@@ -144,7 +179,7 @@ export async function createCashfreeOrder(
         order_amount: number;
         order_currency: string;
         order_status: string;
-    }>('POST', '/orders', payload);
+    }>(environment, 'POST', '/orders', payload);
 
     if (!data.payment_session_id || !data.order_id) {
         throw new Error('Cashfree did not return a payment session');
@@ -156,7 +191,7 @@ export async function createCashfreeOrder(
         orderAmount: Number(data.order_amount),
         orderCurrency: data.order_currency || 'INR',
         orderStatus: data.order_status,
-        environment: getCashfreeEnvironment(),
+        environment,
     };
 }
 
@@ -168,12 +203,17 @@ export type CashfreeFetchedOrder = {
     userId?: string;
     type?: string;
     cfPaymentId?: string | null;
+    environment: CashfreeEnvironment;
 };
 
 /**
  * Fetch order status from Cashfree. Paid orders have order_status === 'PAID'.
  */
-export async function fetchCashfreeOrder(orderId: string): Promise<CashfreeFetchedOrder> {
+export async function fetchCashfreeOrder(
+    orderId: string,
+    isTestAccount = false
+): Promise<CashfreeFetchedOrder> {
+    const environment = resolveCashfreeEnvironment(isTestAccount);
     const data = await cashfreeRequest<{
         order_id: string;
         order_amount: number;
@@ -181,7 +221,7 @@ export async function fetchCashfreeOrder(orderId: string): Promise<CashfreeFetch
         order_status: string;
         order_tags?: Record<string, string>;
         cf_order_id?: string;
-    }>('GET', `/orders/${encodeURIComponent(orderId)}`);
+    }>(environment, 'GET', `/orders/${encodeURIComponent(orderId)}`);
 
     return {
         orderId: data.order_id,
@@ -191,6 +231,7 @@ export async function fetchCashfreeOrder(orderId: string): Promise<CashfreeFetch
         userId: data.order_tags?.userId,
         type: data.order_tags?.type,
         cfPaymentId: data.cf_order_id || null,
+        environment,
     };
 }
 
@@ -212,9 +253,7 @@ function hmacMatches(secret: string, signedPayload: string, signature: string): 
 
 /**
  * Verify Cashfree webhook signature (x-webhook-signature + x-webhook-timestamp).
- * Cashfree PG signs with your client secret key (CASHFREE_SECRET_KEY). The
- * dashboard does not collect a separate webhook secret — that is expected.
- * CASHFREE_WEBHOOK_SECRET is only tried if set (rare custom setups).
+ * Tries both live and sandbox client secrets so either environment's webhooks work.
  */
 export function verifyCashfreeWebhook(
     payload: string,
@@ -227,9 +266,13 @@ export function verifyCashfreeWebhook(
     }
 
     const signedPayload = `${timestamp}${payload}`;
+    const live = getCashfreeCredentials('PRODUCTION');
+    const sandbox = getCashfreeCredentials('SANDBOX');
     const secrets = [
-        getCashfreeSecretKey(),
+        live.secretKey,
+        sandbox.secretKey,
         process.env.CASHFREE_WEBHOOK_SECRET?.trim() || '',
+        process.env.CASHFREE_TEST_WEBHOOK_SECRET?.trim() || '',
     ].filter(Boolean);
 
     if (secrets.length === 0) {
